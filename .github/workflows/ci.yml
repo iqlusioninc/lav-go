@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    name: Go stable (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Run pure Go tests
+        run: CGO_ENABLED=0 go test ./...
+      - name: Check formatting, run vet and test for races
+        if: runner.arch == 'X64'
+        run: |
+          gofmt -w .
+          git diff --exit-code
+          go vet ./...
+          go test -race ./...
+
+  interop:
+    name: Minimum Go / C and Rust interoperability
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check out the C reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tarcieri/lav
+          ref: 64574f85c576679eb3216ca71079829b0ede2b11
+          path: testdata/c-reference
+          persist-credentials: false
+      - name: Reproduce the C known-answer vectors
+        run: |
+          make -C testdata/c-reference kat
+          testdata/c-reference/kat --full > "$RUNNER_TEMP/lav-kats.rsp"
+          cmp testdata/lav-kats.rsp "$RUNNER_TEMP/lav-kats.rsp"
+      - name: Build the C verifier
+        run: |
+          ref=testdata/c-reference
+          cc -O2 -mavx2 -mfma -maes \
+            -I"$ref/lav" -I"$ref/rounding" -I"$ref/lanes_plus" -I"$ref/lanes" -I"$ref/prg" \
+            testdata/c_verify.c "$ref"/lav/*.c "$ref"/rounding/*.c \
+            "$ref"/lanes_plus/*.c "$ref"/lanes/*.c "$ref"/prg/*.c -o "$RUNNER_TEMP/lav-c-verify"
+      - name: Build the Rust prover and verifier
+        run: |
+          cargo build --locked --release --manifest-path testdata/rust-interop/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/lav-rust-interop"
+      - name: Run all tests with live C and Rust verification
+        env:
+          CGO_ENABLED: '0'
+          LAV_C_VERIFIER: ${{ runner.temp }}/lav-c-verify
+          LAV_RUST_INTEROP: ${{ runner.temp }}/lav-rust-interop/release/lav-interop
+        run: go test -count=1 -v ./...
